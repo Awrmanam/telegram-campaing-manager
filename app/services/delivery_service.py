@@ -142,12 +142,14 @@ class DeliveryService:
                     if not target.is_forum and topic_id is not None:
                         raise ValueError("گروه دیگر Forum نیست؛ مقصد تاپیک نامعتبر است.")
                     reply_to = topic_id if topic_id and topic_id != 1 else None
-                    peer = await resolve_peer(client, target.telegram_chat_id)
+                    peer = await resolve_peer(
+                        client, target.telegram_chat_id, username=target.username
+                    )
                     if message.message_type == MessageType.FORWARD:
                         sent_id = await forward_original(
                             client, target.telegram_chat_id,
                             message.forward_chat_ref, message.forward_message_id,
-                            topic_id=topic_id,
+                            topic_id=topic_id, destination_username=target.username,
                         )
                     elif message.message_type == MessageType.PHOTO:
                         sent = await client.send_file(
