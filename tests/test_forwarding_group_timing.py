@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon import types, utils
 
 from app.campaigns.per_target import active_links, aware
 from app.campaigns.service import activate_campaign
@@ -55,6 +56,89 @@ async def test_forward_entire_album_and_preserve_source():
         "from_peer": "input-source",
     }
 
+
+
+
+@pytest.mark.asyncio
+async def test_registered_peer_not_in_dialogs_resolves_from_session_cache():
+    destination = types.InputPeerChannel(channel_id=42, access_hash=123456)
+    chat_id = utils.get_peer_id(destination)
+    calls = []
+
+    class Client:
+        async def iter_dialogs(self):
+            if False:
+                yield None
+
+        async def get_input_entity(self, reference):
+            calls.append(reference)
+            if reference == chat_id:
+                return destination
+            raise ValueError("Unexpected peer")
+
+    assert await resolve_peer(Client(), chat_id) == destination
+    assert calls == [chat_id]
+
+
+@pytest.mark.asyncio
+async def test_registered_peer_can_use_verified_public_username():
+    destination = types.InputPeerChannel(channel_id=42, access_hash=123456)
+    chat_id = utils.get_peer_id(destination)
+    calls = []
+
+    class Client:
+        async def iter_dialogs(self):
+            if False:
+                yield None
+
+        async def get_input_entity(self, reference):
+            calls.append(reference)
+            if reference == "@publicgroup":
+                return destination
+            raise ValueError("Not cached")
+
+    assert await resolve_peer(
+        Client(), chat_id, username="publicgroup"
+    ) == destination
+    assert calls == [chat_id, "@publicgroup"]
+
+
+@pytest.mark.asyncio
+async def test_public_username_does_not_redirect_to_different_group():
+    destination = types.InputPeerChannel(channel_id=42, access_hash=123456)
+    old_chat = utils.get_peer_id(types.InputPeerChannel(channel_id=99, access_hash=0))
+
+    class Client:
+        async def iter_dialogs(self):
+            if False:
+                yield None
+
+        async def get_input_entity(self, reference):
+            if reference == "@publicgroup":
+                return destination
+            raise ValueError("Not cached")
+
+    with pytest.raises(ValueError, match=str(old_chat)):
+        await resolve_peer(Client(), old_chat, username="publicgroup")
+
+
+@pytest.mark.asyncio
+async def test_unavailable_private_group_is_not_guessed_or_auto_joined():
+    chat_id = utils.get_peer_id(types.InputPeerChannel(channel_id=99, access_hash=0))
+    calls = []
+
+    class Client:
+        async def iter_dialogs(self):
+            if False:
+                yield None
+
+        async def get_input_entity(self, reference):
+            calls.append(reference)
+            raise ValueError("Not cached")
+
+    with pytest.raises(ValueError, match="حساب ارسال کمپین"):
+        await resolve_peer(Client(), chat_id)
+    assert calls == [chat_id]
 
 @pytest.mark.asyncio
 async def test_group_intervals_create_independent_due_dates():

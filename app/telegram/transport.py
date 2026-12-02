@@ -4,28 +4,54 @@ from __future__ import annotations
 import logging
 from secrets import randbits
 
-from telethon import functions, types
+from telethon import functions, types, utils
 from telethon.errors import PeerIdInvalidError, RPCError
 
 logger = logging.getLogger(__name__)
 
 
-async def resolve_peer(client, reference: str | int):
-    """For numeric chat IDs, refresh from this account's own dialogs/access hashes.
+async def resolve_peer(client, reference: str | int, *, username: str | None = None):
+    """Resolve a saved chat against the sender's own dialogs, session, or username.
 
-    Telegram needs an InputPeer, not just the ID saved by the bot.
-    Never join unknown groups or guess a peer.
+    Numeric IDs alone cannot create a missing channel access hash. Never join
+    another chat, guess a hash, or silently redirect to a username with a
+    different Telegram ID than the explicitly registered destination.
     """
     if isinstance(reference, str) and reference.lstrip("-").isdigit():
         reference = int(reference)
     if isinstance(reference, int):
-        # Lightweight delivery test doubles do not implement Telethon dialogs.
+        # Some minimal test clients have no Telethon entity-discovery surface.
         if not hasattr(client, "iter_dialogs"):
             return reference
         async for dialog in client.iter_dialogs():
             if dialog.id == reference:
                 return dialog.input_entity
-        raise ValueError("گروه یا کانال در فهرست گفتگوهای این اکانت پیدا نشد؛ عضویت و دسترسی را بررسی کنید.")
+        # The group may be absent from dialogs yet known to the session cache.
+        if hasattr(client, "get_input_entity"):
+            try:
+                cached = await client.get_input_entity(reference)
+                if utils.get_peer_id(cached) == reference:
+                    return cached
+            except (ValueError, RPCError):
+                logger.debug("registered_peer_not_in_session_cache chat_id=%s", reference)
+            # Resolving @username may work even when the numeric ID is not in
+            # this session. Verify the resulting ID before using the peer.
+            if username:
+                try:
+                    candidate = await client.get_input_entity("@" + username.lstrip("@"))
+                    if utils.get_peer_id(candidate) == reference:
+                        return candidate
+                    logger.warning(
+                        "registered_peer_username_mismatch chat_id=%s username=%s",
+                        reference, username,
+                    )
+                except (ValueError, RPCError):
+                    logger.debug("registered_peer_username_unresolved chat_id=%s", reference)
+        raise ValueError(
+            f"گروه با شناسه {reference} برای این اکانت قابل شناسایی نیست. "
+            "حساب ارسال کمپین را بررسی کنید و گروه را از «👥 گروه‌ها → دریافت گروه‌های اکانت» "
+            "با همان حساب دوباره پیدا کنید. اگر شناسه گروه عوض شده، مقصد کمپین باید اصلاح شود."
+        )
     if not isinstance(reference, str) or not reference:
         raise ValueError("منبع فوروارد معتبر نیست.")
     try:
@@ -97,7 +123,7 @@ async def _copy_to_forum_topic(client, dest_peer, source_messages, topic_id: int
 
 async def forward_original(
     client, destination: str | int, source: str | int, message_id: int,
-    *, topic_id: int | None = None,
+    *, topic_id: int | None = None, destination_username: str | None = None,
 ) -> int:
     """Forward a Telegram post/album; use a safe forum copy as a last resort.
 
@@ -105,7 +131,7 @@ async def forward_original(
     servers reject top_msg_id or route it into General. For non-protected
     messages only, retry with reply_to=topic_id as a copy and verify placement.
     """
-    dest_peer = await resolve_peer(client, destination)
+    dest_peer = await resolve_peer(client, destination, username=destination_username)
     src_peer = await resolve_peer(client, source)
     original = await client.get_messages(src_peer, ids=message_id)
     if not original or getattr(original, "id", None) is None:
