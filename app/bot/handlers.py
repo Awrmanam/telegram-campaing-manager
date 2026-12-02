@@ -565,8 +565,14 @@ def build_router(
         cid = int(call.data.rsplit(":", 1)[1])
         async with sessions() as session:
             campaign = await session.get(Campaign, cid)
+            if campaign is None:
+                await call.answer("کمپین پیدا نشد.", show_alert=True)
+                return
+            if campaign.enabled:
+                await call.answer("کمپین از قبل فعال است.", show_alert=True)
+                return
             try:
-                await activate_campaign(session, campaign)
+                await activate_campaign(session, campaign, immediate=True)
             except CampaignValidationError as exc:
                 await call.answer(str(exc), show_alert=True)
                 return
@@ -574,7 +580,7 @@ def build_router(
         if scheduler:
             scheduler.schedule(cid, campaign.next_run_at)
         await show_campaign(call, cid)
-        await call.answer("فعال شد")
+        await call.answer("فعال شد؛ اولین ارسال همین حالا زمان‌بندی شد.")
 
     @router.callback_query(F.data.startswith("camp:pause:"))
     async def campaign_pause(call: CallbackQuery) -> None:
@@ -720,6 +726,9 @@ def build_router(
         cid = int(call.data.rsplit(":", 1)[1])
         async with sessions() as session:
             campaign = await session.get(Campaign, cid)
+            if campaign is None:
+                await call.answer("کمپین پیدا نشد.", show_alert=True)
+                return
             remaining = retry_wait_seconds(campaign.manual_retry_at)
             if remaining:
                 await call.answer(
@@ -732,8 +741,33 @@ def build_router(
             except CampaignValidationError as exc:
                 await call.answer(str(exc), show_alert=True)
                 return
+            previous_log_id = await session.scalar(
+                select(func.max(DeliveryLog.id)).where(DeliveryLog.campaign_id == cid)
+            ) or 0
         ok = await delivery.execute(cid, manual=True)
-        await call.message.edit_text("✅ اجرا انجام شد." if ok else "❌ اجرا ممکن نبود.")
+        if ok:
+            await call.message.edit_text("✅ ارسال انجام شد.")
+            return
+        async with sessions() as session:
+            failures = (await session.execute(
+                select(TargetChat.title, DeliveryLog.error_type, DeliveryLog.error_message)
+                .join(TargetChat, DeliveryLog.target_chat_id == TargetChat.id)
+                .where(
+                    DeliveryLog.campaign_id == cid,
+                    DeliveryLog.id > previous_log_id,
+                    DeliveryLog.status == DeliveryStatus.FAILED,
+                )
+                .order_by(DeliveryLog.id.desc())
+                .limit(3)
+            )).all()
+        details = "\n".join(
+            f"• {title}: {(error_message or error_type or 'خطای نامشخص')[:300]}"
+            for title, error_type, error_message in failures
+        )
+        await call.message.edit_text(
+            "❌ ارسال ناموفق بود." + (f"\n\nجزئیات:\n{details}" if details else
+                                     "\nگزارش تحویل را بررسی کنید.")
+        )
 
     # Campaign message CRUD and ordering
     @router.callback_query(F.data.startswith("msg:list:"))
