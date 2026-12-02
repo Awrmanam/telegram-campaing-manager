@@ -1622,9 +1622,6 @@ def build_router(
                     raise ValueError("برای ارسال به گروه Forum باید تاپیک انتخاب شود.")
                 if not target.is_forum and topic_id is not None:
                     raise ValueError("این گروه تاپیک ندارد.")
-                peer = await resolve_peer(
-                    client, target.telegram_chat_id, username=target.username
-                )
                 reply_to = topic_id if topic_id and topic_id != 1 else None
                 if item["message_type"] == "FORWARD":
                     await forward_original(
@@ -1632,21 +1629,25 @@ def build_router(
                         item["forward_chat_ref"], item["forward_message_id"],
                         topic_id=topic_id, destination_username=target.username,
                     )
-                elif item["message_type"] == "PHOTO":
-                    media_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    temporary = media_directory / f"test_{call.from_user.id}_{call.id}.jpg"
-                    try:
-                        await call.bot.download(item["file_id"], destination=temporary)
-                        await client.send_file(
-                            peer, str(temporary), caption=item["text"], parse_mode=None,
-                            reply_to=reply_to,
-                        )
-                    finally:
-                        temporary.unlink(missing_ok=True)
                 else:
-                    await client.send_message(
-                        peer, item["text"], parse_mode=None, reply_to=reply_to
+                    peer = await resolve_peer(
+                        client, target.telegram_chat_id, username=target.username
                     )
+                    if item["message_type"] == "PHOTO":
+                        media_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        temporary = media_directory / f"test_{call.from_user.id}_{call.id}.jpg"
+                        try:
+                            await call.bot.download(item["file_id"], destination=temporary)
+                            await client.send_file(
+                                peer, str(temporary), caption=item["text"], parse_mode=None,
+                                reply_to=reply_to,
+                            )
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                    else:
+                        await client.send_message(
+                            peer, item["text"], parse_mode=None, reply_to=reply_to
+                        )
         except Exception as exc:
             logger.exception("test_delivery_failed")
             await call.message.answer(
