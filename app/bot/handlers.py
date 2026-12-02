@@ -1622,13 +1622,15 @@ def build_router(
                     raise ValueError("برای ارسال به گروه Forum باید تاپیک انتخاب شود.")
                 if not target.is_forum and topic_id is not None:
                     raise ValueError("این گروه تاپیک ندارد.")
-                peer = await resolve_peer(client, target.telegram_chat_id)
+                peer = await resolve_peer(
+                    client, target.telegram_chat_id, username=target.username
+                )
                 reply_to = topic_id if topic_id and topic_id != 1 else None
                 if item["message_type"] == "FORWARD":
                     await forward_original(
                         client, target.telegram_chat_id,
                         item["forward_chat_ref"], item["forward_message_id"],
-                        topic_id=topic_id,
+                        topic_id=topic_id, destination_username=target.username,
                     )
                 elif item["message_type"] == "PHOTO":
                     media_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
