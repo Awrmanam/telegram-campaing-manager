@@ -2,11 +2,10 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from telethon import types, utils
-
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from telethon import types, utils
 
 from app.campaigns.per_target import active_links, aware
 from app.campaigns.service import activate_campaign
