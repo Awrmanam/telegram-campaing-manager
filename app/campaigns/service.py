@@ -36,12 +36,21 @@ async def validate_campaign_ready(session: AsyncSession, campaign: Campaign) -> 
 
 
 async def activate_campaign(
-    session: AsyncSession, campaign: Campaign, now: datetime | None = None
+    session: AsyncSession, campaign: Campaign, now: datetime | None = None,
+    *, immediate: bool = False,
 ) -> None:
     await validate_campaign_ready(session, campaign)
     campaign.enabled = True
     base = now or datetime.now(UTC)
     await sync_next_run(session, campaign, reset=True, now=base)
+    if immediate:
+        # The first scheduled run is due now; subsequent runs use each
+        # destination's independent interval in DeliveryService.
+        from app.campaigns.per_target import active_links
+
+        for link, _ in await active_links(session, campaign):
+            link.next_run_at = base
+        campaign.next_run_at = base
 
 
 def pause_campaign(campaign: Campaign) -> None:

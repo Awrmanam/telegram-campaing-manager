@@ -34,40 +34,100 @@ async def resolve_peer(client, reference: str | int):
         raise ValueError("اکانت به کانال مبدأ دسترسی ندارد یا لینک منبع معتبر نیست.") from exc
 
 
+async def _verify_topic_delivery(client, dest_peer, message_ids: list[int], topic_id: int) -> bool:
+    """Check server-side placement, deleting messages sent to a different topic."""
+    received = await client.get_messages(dest_peer, ids=message_ids)
+    received = received if isinstance(received, list) else [received]
+    correct = len(received) == len(message_ids) and all(
+        msg and getattr(msg, "reply_to", None)
+        and (
+            getattr(msg.reply_to, "reply_to_top_id", None) == topic_id
+            or getattr(msg.reply_to, "reply_to_msg_id", None) == topic_id
+        )
+        for msg in received
+    )
+    if correct:
+        return True
+    try:
+        await client.delete_messages(dest_peer, message_ids)
+    except (RPCError, OSError, ValueError) as exc:
+        logger.exception("failed_to_delete_wrong_topic_message")
+        raise ValueError(
+            "تلگرام پیام را به تاپیک اشتباه فرستاد و حذف خودکار هم ناموفق بود. "
+            "قبل از تلاش دوباره، گروه را دستی بررسی کنید."
+        ) from exc
+    return False
+
+
+async def _copy_to_forum_topic(client, dest_peer, source_messages, topic_id: int) -> int:
+    """Resend an accessible post into a forum when native forwarding is rejected.
+
+    The copy keeps the text/media, but does not have Telegram's 'Forwarded from'
+    attribution. Never attempt this fallback for a protected source message.
+    """
+    if any(getattr(msg, "noforwards", False) for msg in source_messages):
+        raise ValueError("منبع این پست ارسال مجدد را محدود کرده است؛ کپی انجام نمی‌شود.")
+    if len(source_messages) > 1:
+        if any(getattr(msg, "media", None) is None for msg in source_messages):
+            raise ValueError("آلبوم مبدأ برای ارسال مجدد در تاپیک ناقص است.")
+        sent = await client.send_file(
+            dest_peer,
+            [msg.media for msg in source_messages],
+            caption=[getattr(msg, "message", "") or "" for msg in source_messages],
+            formatting_entities=[getattr(msg, "entities", None) or []
+                                 for msg in source_messages],
+            reply_to=topic_id,
+        )
+    else:
+        sent = await client.send_message(
+            dest_peer, source_messages[0], reply_to=topic_id
+        )
+    sent = sent if isinstance(sent, list) else [sent]
+    sent_ids = [msg.id for msg in sent if msg and getattr(msg, "id", None)]
+    if not sent_ids or len(sent_ids) != len(source_messages):
+        raise ValueError("کپی پست انجام شد اما شناسه‌های کافی برای تأیید تاپیک دریافت نشد.")
+    if not await _verify_topic_delivery(client, dest_peer, sent_ids, topic_id):
+        raise ValueError("کپی پست نیز به تاپیک انتخابی نرسید؛ پیام اشتباه حذف شد.")
+    logger.info(
+        "forum_forward_copied_without_forward_header topic_id=%s message_count=%d",
+        topic_id, len(source_messages),
+    )
+    return sent_ids[0]
+
+
 async def forward_original(
     client, destination: str | int, source: str | int, message_id: int,
     *, topic_id: int | None = None,
 ) -> int:
-    """Forward an entire Telegram source album when the selected post is grouped.
+    """Forward a Telegram post/album; use a safe forum copy as a last resort.
 
-    Native MTProto forwarding keeps Telegram's original captions and media without
-    downloading/reuploading. Sources with protected forwarding are rejected by Telegram.
+    Native forwarding is preferred to preserve attribution. Some Telegram
+    servers reject top_msg_id or route it into General. For non-protected
+    messages only, retry with reply_to=topic_id as a copy and verify placement.
     """
     dest_peer = await resolve_peer(client, destination)
     src_peer = await resolve_peer(client, source)
     original = await client.get_messages(src_peer, ids=message_id)
     if not original or getattr(original, "id", None) is None:
         raise ValueError("پست مبدأ حذف شده یا برای این اکانت قابل مشاهده نیست.")
-    ids = [original.id]
+    source_messages = [original]
     if original.grouped_id:
         lo = max(1, original.id - 20)
         hi = original.id + 21
         nearby = await client.get_messages(src_peer, ids=list(range(lo, hi)))
-        ids = sorted(
-            msg.id for msg in nearby
-            if msg and getattr(msg, "grouped_id", None) == original.grouped_id
+        grouped = sorted(
+            (msg for msg in nearby if msg and
+             getattr(msg, "grouped_id", None) == original.grouped_id),
+            key=lambda msg: msg.id,
         )
-        if not ids:
-            ids = [original.id]
+        if grouped:
+            source_messages = grouped
+    ids = [msg.id for msg in source_messages]
     if topic_id is not None and topic_id != 1:
         if topic_id <= 0:
             raise ValueError("شناسه تاپیک معتبر نیست.")
-        # Access to the source post is confirmed above by get_messages().
-        # The MTProto forward request may still be rejected by Telegram; never
-        # silently retry without top_msg_id, which would post into General.
-        # Telethon's convenience forward_messages does not accept a forum topic.
-        # Use the official MTProto top_msg_id, then verify actual destinations:
-        # some Telegram servers route forwards into General despite top_msg_id.
+        # Native MTProto top_msg_id sometimes fails or routes into General.
+        # Never retry in General, and never leave misrouted messages behind.
         try:
             updates = await client(
                 functions.messages.ForwardMessagesRequest(
@@ -78,49 +138,33 @@ async def forward_original(
                     top_msg_id=topic_id,
                 )
             )
-        except PeerIdInvalidError as exc:
+        except PeerIdInvalidError:
             logger.warning(
                 "forum_native_forward_rejected source_peer_type=%s "
                 "destination_peer_type=%s topic_id=%s message_count=%d",
-                type(src_peer).__name__,
-                type(dest_peer).__name__,
-                topic_id,
-                len(ids),
+                type(src_peer).__name__, type(dest_peer).__name__, topic_id, len(ids),
             )
-            raise ValueError(
-                "تلگرام فوروارد مستقیم به این تاپیک را با PEER_ID_INVALID رد کرد. "
-                "خواندن پست مبدأ ممکن بود، ولی درخواست فوروارد پذیرفته نشد. "
-                "اول یک پیام متنی ساده به همین تاپیک تست کن؛ اگر ارسال شد، "
-                "مشکل از مسیر فوروارد/مبدأ است. "
-                "بدون تأیید مقصد، پیام به تاپیک عمومی فرستاده نمی‌شود."
-            ) from exc
+            return await _copy_to_forum_topic(
+                client, dest_peer, source_messages, topic_id
+            )
         sent_ids = [
             update.id for update in getattr(updates, "updates", [])
             if isinstance(update, types.UpdateMessageID)
         ]
         if not sent_ids:
-            raise ValueError("فوروارد ثبت شد ولی شناسه پیام ارسالی برای بررسی تاپیک دریافت نشد.")
-        received = await client.get_messages(dest_peer, ids=sent_ids)
-        received = received if isinstance(received, list) else [received]
-        correct = len(received) == len(sent_ids) and all(
-            msg and getattr(msg, "reply_to", None)
-            and (
-                getattr(msg.reply_to, "reply_to_top_id", None) == topic_id
-                or getattr(msg.reply_to, "reply_to_msg_id", None) == topic_id
-            )
-            for msg in received
-        )
-        if not correct:
-            # Fail closed: don't leave a silently misrouted post in General.
-            try:
-                await client.delete_messages(dest_peer, sent_ids)
-            except (RPCError, OSError, ValueError):
-                logger.exception("failed_to_delete_wrong_topic_forward")
             raise ValueError(
-                "تلگرام فوروارد را به تاپیک انتخابی هدایت نکرد؛ "
-                "ارسال تأیید نشد. تاپیک را بررسی کنید."
+                "فوروارد ثبت شد اما شناسه پیام برای بررسی تاپیک دریافت نشد؛ "
+                "گروه را بررسی کنید."
             )
-        return sent_ids[0]
+        if await _verify_topic_delivery(client, dest_peer, sent_ids, topic_id):
+            return sent_ids[0]
+        logger.warning(
+            "forum_native_forward_misrouted_and_removed topic_id=%s count=%d",
+            topic_id, len(sent_ids),
+        )
+        return await _copy_to_forum_topic(
+            client, dest_peer, source_messages, topic_id
+        )
     sent = await client.forward_messages(dest_peer, ids, from_peer=src_peer)
     if not sent:
         raise ValueError("تلگرام فوروارد را انجام نداد.")

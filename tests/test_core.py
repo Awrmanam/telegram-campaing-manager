@@ -475,6 +475,29 @@ async def test_pause_long_delay_resume_uses_fresh_schedule(sessions):
 
 
 @pytest.mark.asyncio
+async def test_immediate_activation_delivers_now_then_uses_interval(sessions):
+    _, _, campaign_id = await seed(sessions)
+    now = datetime.now(UTC)
+    async with sessions() as session:
+        campaign = await session.get(Campaign, campaign_id)
+        campaign.enabled = False
+        await activate_campaign(session, campaign, now, immediate=True)
+        assert campaign.enabled
+        assert campaign.next_run_at == now
+        await session.commit()
+
+    clients = FakeClients()
+    assert await DeliveryService(sessions, clients, 0, 0).execute(campaign_id)
+    assert clients.calls == 1
+    async with sessions() as session:
+        campaign = await session.get(Campaign, campaign_id)
+        assert campaign.next_run_at is not None
+        due = campaign.next_run_at.replace(tzinfo=UTC)
+        assert due > now + timedelta(minutes=59)
+        assert campaign.rotation_index == 0
+
+
+@pytest.mark.asyncio
 async def test_active_interval_reschedule_replaces_job_time(sessions):
     _, _, campaign_id = await seed(sessions)
     scheduler = CampaignScheduler(sessions, object(), "UTC")

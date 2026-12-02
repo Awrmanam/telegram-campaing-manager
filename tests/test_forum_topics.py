@@ -208,7 +208,7 @@ async def test_additive_sqlite_migration_preserves_existing_target_rows():
 
 
 @pytest.mark.asyncio
-async def test_invalid_peer_forward_keeps_topic_safe_and_explains_error():
+async def test_invalid_peer_forward_copies_only_into_selected_topic():
     calls = []
 
     class Client:
@@ -219,22 +219,163 @@ async def test_invalid_peer_forward_keeps_topic_safe_and_explains_error():
             return "source-peer"
 
         async def get_messages(self, peer, ids):
-            assert peer == "source-peer"
-            return SimpleNamespace(id=50, grouped_id=None)
+            if peer == "source-peer":
+                return SimpleNamespace(
+                    id=50, grouped_id=None, message="Announcement", noforwards=False
+                )
+            return [SimpleNamespace(
+                id=900, reply_to=SimpleNamespace(reply_to_top_id=100)
+            )]
 
         async def __call__(self, request):
             calls.append(request)
             raise PeerIdInvalidError(request=None)
 
-        async def forward_messages(self, *args, **kwargs):
-            raise AssertionError("Must not retry into General topic!")
+        async def send_message(self, destination, message, **kwargs):
+            calls.append(("copy", destination, message.message, kwargs))
+            return SimpleNamespace(id=900)
 
-    with pytest.raises(ValueError, match="PEER_ID_INVALID"):
-        await forward_original(
-            Client(), -10042, "@channel", 50, topic_id=100
-        )
-    assert len(calls) == 1
+        async def forward_messages(self, *args, **kwargs):
+            raise AssertionError("Must not retry native forwarding into General!")
+
+    assert await forward_original(Client(), -10042, "@channel", 50, topic_id=100) == 900
+    assert isinstance(calls[0], functions.messages.ForwardMessagesRequest)
     assert calls[0].top_msg_id == 100
+    assert calls[1] == ("copy", "forum-peer", "Announcement", {"reply_to": 100})
+
+
+@pytest.mark.asyncio
+async def test_protected_post_never_copied_after_native_rejection():
+    class Client:
+        async def iter_dialogs(self):
+            yield SimpleNamespace(id=-10042, input_entity="forum-peer")
+
+        async def get_input_entity(self, ref):
+            return "source-peer"
+
+        async def get_messages(self, peer, ids):
+            return SimpleNamespace(id=50, grouped_id=None, noforwards=True)
+
+        async def __call__(self, request):
+            raise PeerIdInvalidError(request=None)
+
+        async def send_message(self, *args, **kwargs):
+            raise AssertionError("Protected content must not be copied")
+
+    with pytest.raises(ValueError, match="محدود"):
+        await forward_original(Client(), -10042, "@channel", 50, topic_id=100)
+
+
+@pytest.mark.asyncio
+async def test_misrouted_native_forward_is_deleted_before_topic_copy():
+    events = []
+
+    class Client:
+        async def iter_dialogs(self):
+            yield SimpleNamespace(id=-10042, input_entity="forum-peer")
+
+        async def get_input_entity(self, ref):
+            return "source-peer"
+
+        async def get_messages(self, peer, ids):
+            if peer == "source-peer":
+                return SimpleNamespace(
+                    id=50, grouped_id=None, message="Announcement", noforwards=False
+                )
+            if ids == [700]:
+                return [SimpleNamespace(id=700, reply_to=None)]
+            return [SimpleNamespace(
+                id=900, reply_to=SimpleNamespace(reply_to_top_id=100)
+            )]
+
+        async def __call__(self, request):
+            events.append("native")
+            return SimpleNamespace(
+                updates=[types.UpdateMessageID(id=700, random_id=123)]
+            )
+
+        async def delete_messages(self, peer, ids):
+            events.append(("delete", ids))
+
+        async def send_message(self, destination, message, **kwargs):
+            events.append(("copy", kwargs["reply_to"]))
+            return SimpleNamespace(id=900)
+
+    assert await forward_original(Client(), -10042, "@channel", 50, topic_id=100) == 900
+    assert events == ["native", ("delete", [700]), ("copy", 100)]
+
+
+@pytest.mark.asyncio
+async def test_forum_album_copy_preserves_media_order_and_captions():
+    originals = [
+        SimpleNamespace(
+            id=i, grouped_id=77, media=f"media-{i}", message=f"caption-{i}",
+            entities=[], noforwards=False,
+        )
+        for i in (50, 51, 52)
+    ]
+    calls = []
+
+    class Client:
+        async def iter_dialogs(self):
+            yield SimpleNamespace(id=-10042, input_entity="forum-peer")
+
+        async def get_input_entity(self, ref):
+            return "source-peer"
+
+        async def get_messages(self, peer, ids):
+            if peer == "source-peer":
+                if isinstance(ids, int):
+                    return originals[1]
+                return [x if x.id in ids else None for x in originals]
+            return [
+                SimpleNamespace(id=i, reply_to=SimpleNamespace(reply_to_top_id=100))
+                for i in (900, 901, 902)
+            ]
+
+        async def __call__(self, request):
+            raise PeerIdInvalidError(request=None)
+
+        async def send_file(self, peer, files, **kwargs):
+            calls.append((peer, files, kwargs))
+            return [SimpleNamespace(id=i) for i in (900, 901, 902)]
+
+    assert await forward_original(Client(), -10042, "@channel", 51, topic_id=100) == 900
+    assert calls[0][0] == "forum-peer"
+    assert calls[0][1] == ["media-50", "media-51", "media-52"]
+    assert calls[0][2]["caption"] == ["caption-50", "caption-51", "caption-52"]
+    assert calls[0][2]["reply_to"] == 100
+
+
+@pytest.mark.asyncio
+async def test_failed_delete_does_not_duplicate_misrouted_forward():
+    class Client:
+        async def iter_dialogs(self):
+            yield SimpleNamespace(id=-10042, input_entity="forum-peer")
+
+        async def get_input_entity(self, ref):
+            return "source-peer"
+
+        async def get_messages(self, peer, ids):
+            if peer == "source-peer":
+                return SimpleNamespace(
+                    id=50, grouped_id=None, message="x", noforwards=False
+                )
+            return [SimpleNamespace(id=700, reply_to=None)]
+
+        async def __call__(self, request):
+            return SimpleNamespace(
+                updates=[types.UpdateMessageID(id=700, random_id=123)]
+            )
+
+        async def delete_messages(self, peer, ids):
+            raise ValueError("Deletion denied")
+
+        async def send_message(self, *args, **kwargs):
+            raise AssertionError("Must not copy if General cleanup failed")
+
+    with pytest.raises(ValueError, match="حذف خودکار"):
+        await forward_original(Client(), -10042, "@channel", 50, topic_id=100)
 
 
 @pytest.mark.asyncio
