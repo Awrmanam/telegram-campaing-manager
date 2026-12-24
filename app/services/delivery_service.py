@@ -112,11 +112,15 @@ class DeliveryService:
                         f"sender:{account.id}:connection",
                         f"اتصال حساب {account.label} برای کمپین {campaign.name} برقرار نشد ({type(exc).__name__}).",
                     )
-                # Avoid a tight retry loop when the account is disconnected.
-                if not manual:
+                # Cool down instead of hammering a disconnected sender. Preserve
+                # the current campaign message; no target was attempted.
+                retry_at = now + timedelta(minutes=5)
+                if manual:
+                    campaign.manual_retry_at = retry_at
+                else:
                     for link, _ in await active_links(session, campaign):
                         if link.next_run_at is None or aware(link.next_run_at) <= now:
-                            link.next_run_at = now + timedelta(minutes=5)
+                            link.next_run_at = retry_at
                 await self._finish(session, campaign, token, failed=True, manual=manual)
                 return False
             had_failure = False
@@ -185,6 +189,49 @@ class DeliveryService:
                             f"تلگرام برای حساب {account.label} توقف {exc.seconds} ثانیه‌ای اعلام کرد. کمپین زودتر از پایان آن اجرا نمی‌شود.",
                         )
                     break
+                except ConnectionError as exc:
+                    # This error commonly occurs *before* Telegram accepts a
+                    # request. Stop this batch; attempting the remaining groups
+                    # with the same disconnected client only creates more errors.
+                    #
+                    # Never retry immediately inside the send call: if a different
+                    # connection failure happened after submission, an immediate
+                    # retry could duplicate a post.
+                    log.status = DeliveryStatus.RETRY
+                    log.error_type = type(exc).__name__
+                    log.error_message = str(exc)[:1000]
+                    log.completed_at = datetime.now(UTC)
+                    retry_at = datetime.now(UTC) + timedelta(minutes=5)
+                    if manual:
+                        campaign.manual_delivery_cursor = position
+                        campaign.manual_retry_at = retry_at
+                    else:
+                        # Successful targets earlier in this run already have
+                        # their next_due advanced. Defer only not-yet-completed
+                        # targets, preserving the current rotated message.
+                        for pending in targets[position:]:
+                            links[pending.id].next_run_at = retry_at
+                        campaign.delivery_cursor = 0
+                        await sync_next_run(session, campaign, now=retry_at)
+                        campaign.next_run_at = max(
+                            aware(campaign.next_run_at), retry_at
+                        )
+                    campaign.execution_token = campaign.execution_started_at = None
+                    campaign.failure_count += 1
+                    await session.commit()
+                    logger.warning(
+                        "sender_disconnected_during_campaign account_id=%s "
+                        "campaign_id=%s target_id=%s",
+                        account.id, campaign.id, target.id,
+                    )
+                    if self.alerts:
+                        await self.alerts.send(
+                            f"sender:{account.id}:disconnected",
+                            f"اتصال حساب {account.label} در کمپین {campaign.name} قطع شد. "
+                            "ارسال‌های باقی‌مانده فعلاً متوقف و برای ۵ دقیقه بعد "
+                            "زمان‌بندی شدند؛ لطفاً اتصال سرور به تلگرام را بررسی کنید.",
+                        )
+                    return False
                 except (
                     ChatWriteForbiddenError,
                     UserBannedInChannelError,
