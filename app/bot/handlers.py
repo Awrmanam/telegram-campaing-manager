@@ -732,7 +732,7 @@ def build_router(
             remaining = retry_wait_seconds(campaign.manual_retry_at)
             if remaining:
                 await call.answer(
-                    f"تلگرام توقف خواسته است؛ {remaining} ثانیه دیگر، در {display_time(campaign.manual_retry_at)} دوباره تلاش کنید.",
+                    f"ارسال موقتاً متوقف است؛ {remaining} ثانیه دیگر، در {display_time(campaign.manual_retry_at)} دوباره تلاش کنید.",
                     show_alert=True,
                 )
                 return
@@ -755,7 +755,7 @@ def build_router(
                 .where(
                     DeliveryLog.campaign_id == cid,
                     DeliveryLog.id > previous_log_id,
-                    DeliveryLog.status == DeliveryStatus.FAILED,
+                    DeliveryLog.status.in_([DeliveryStatus.FAILED, DeliveryStatus.RETRY]),
                 )
                 .order_by(DeliveryLog.id.desc())
                 .limit(3)
